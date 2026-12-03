@@ -18,6 +18,7 @@ import sys
 import threading
 import traceback
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
 from .app_io import log_path_for, parse_sheet, report_error, write_log_file
@@ -32,7 +33,82 @@ from .archive import FILENAME_PATTERN_HINT as ARCHIVE_PATTERN_HINT
 from .transfer import FILENAME_PATTERN_HINT
 
 PAD = dict(padx=6, pady=3)
-MONO = ("Consolas", 10)
+MONO = "FpfMono"             # 等宽字体(日志框 / 输入框), 由 UIScale 创建并随字体大小缩放
+MONO_BOLD = "FpfMonoBold"
+
+
+# ==============================================================================
+# 字体大小: 菜单「视图 → 字体大小」/ Ctrl + 加减号 / Ctrl + 鼠标滚轮, 自动保存
+# ==============================================================================
+FONT_SCALES = [80, 90, 100, 110, 125, 150, 175, 200]   # 百分比
+DEFAULT_FONT_SCALE = 125
+# 界面用到的 Tk 命名字体: 改它们的字号, 所有控件(按钮/标签/表格/输入框等)一起变
+_NAMED_FONTS = ("TkDefaultFont", "TkTextFont", "TkHeadingFont", "TkMenuFont", "TkCaptionFont",
+                "TkSmallCaptionFont", "TkIconFont", "TkTooltipFont", "TkFixedFont")
+
+
+class UIScale:
+    def __init__(self, root: tk.Tk, scale: int):
+        self.root = root
+        self.dpi = max(1.0, root.winfo_fpixels("1i") / 96.0)     # 屏幕缩放 (100% = 1.0)
+        self.base: dict[str, int] = {}
+        for name in _NAMED_FONTS:
+            try:
+                f = tkfont.nametofont(name, root=root)
+            except tk.TclError:
+                continue
+            size = f.actual("size") if f.cget("size") == 0 else f.cget("size")
+            self.base[name] = size or 9
+        mono = "Consolas" if "Consolas" in tkfont.families(root) else \
+            tkfont.nametofont("TkFixedFont", root=root).actual("family")
+        self.base[MONO] = self.base[MONO_BOLD] = 10
+        # 必须保留引用, 否则 Python 对象回收时命名字体会被删除
+        self._own_fonts = [tkfont.Font(root=root, name=MONO, family=mono, size=10),
+                           tkfont.Font(root=root, name=MONO_BOLD, family=mono, size=10, weight="bold")]
+        self.trees: list[tuple[ttk.Treeview, dict[str, int]]] = []
+        self.callbacks: list = []
+        self.scale = 100
+        self.set(scale)
+
+    @property
+    def factor(self) -> float:
+        return self.scale / 100.0
+
+    def px(self, n: float) -> int:
+        """按 屏幕缩放 × 字体大小 换算像素(表格列宽、换行宽度等)"""
+        return int(round(n * self.dpi * self.factor))
+
+    def set(self, scale: int):
+        scale = min(max(int(scale), FONT_SCALES[0]), FONT_SCALES[-1])
+        self.scale = scale
+        for name, base in self.base.items():
+            size = int(round(abs(base) * self.factor)) or 1
+            tkfont.nametofont(name, root=self.root).configure(size=size if base > 0 else -size)
+        style = ttk.Style(self.root)
+        line = tkfont.nametofont("TkDefaultFont", root=self.root).metrics("linespace")
+        style.configure("Treeview", rowheight=line + int(round(6 * self.dpi)))
+        style.configure("TNotebook.Tab", padding=(self.px(10), self.px(4)))
+        for tree, widths in list(self.trees):
+            try:
+                for col, w in widths.items():
+                    tree.column(col, width=self.px(w))
+            except tk.TclError:
+                self.trees.remove((tree, widths))
+        for cb in self.callbacks:
+            cb()
+
+    def step(self, delta: int):
+        cur = min(range(len(FONT_SCALES)), key=lambda i: abs(FONT_SCALES[i] - self.scale))
+        self.set(FONT_SCALES[min(max(cur + delta, 0), len(FONT_SCALES) - 1)])
+
+    def register_tree(self, tree: ttk.Treeview, widths: dict[str, int]):
+        """表格列宽随字体一起缩放(widths 为 100% 时的像素宽度)"""
+        self.trees.append((tree, widths))
+        for col, w in widths.items():
+            tree.column(col, width=self.px(w))
+
+
+UI: UIScale | None = None      # App 启动时创建
 
 
 # ==============================================================================
@@ -54,8 +130,8 @@ class LogView:
         sb.pack(side="right", fill="y")
         for tag, color in self.COLORS.items():
             self.txt.tag_configure(tag, foreground=color)
-        self.txt.tag_configure("strong", font=MONO + ("bold",))
-        self.txt.tag_configure("h1", foreground="#24292f", font=MONO + ("bold",))
+        self.txt.tag_configure("strong", font=MONO_BOLD)
+        self.txt.tag_configure("h1", foreground="#24292f", font=MONO_BOLD)
         self.sym = SYMBOLS_WIN if sys.platform.startswith("win") else SYMBOLS
         self.step_line = None
 
@@ -453,6 +529,8 @@ class EditableTable:
         for name, width, _ in columns:
             self.tree.heading(name, text=name)
             self.tree.column(name, width=width, anchor="w", stretch=True)
+        if UI:
+            UI.register_tree(self.tree, {c[0]: c[1] for c in columns})
         sb = ttk.Scrollbar(self.frame, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="both", expand=True)
@@ -561,6 +639,15 @@ class EditableTable:
         w_.destroy()
 
 
+def _desc(parent, text, width=820):
+    """说明文字: 自动换行, 换行宽度随字体大小变化"""
+    lbl = ttk.Label(parent, foreground="#666", text=text, wraplength=UI.px(width) if UI else width)
+    lbl.pack(anchor="w")
+    if UI:
+        UI.callbacks.append(lambda: lbl.winfo_exists() and lbl.configure(wraplength=UI.px(width)))
+    return lbl
+
+
 class BreedTab:
     EXAMPLE = "S332\nSYX32\n托美\nX31\n长白\n二元\nP"
     RESULT_COLS = ["输入", "品种", "品系", "品系编码", "血统构成", "与内置默认对比"]
@@ -595,9 +682,9 @@ class BreedTab:
         # 品种规则
         f1 = ttk.Frame(nb, padding=4)
         nb.add(f1, text="品种规则")
-        ttk.Label(f1, foreground="#666", text=(
+        _desc(f1, (
             "按顺序匹配, 第一个命中的生效。匹配对象已去空格、转大写 (如 \" s 332\" → \"S332\")。"
-            "包含 / 开头是 / 等于 可用 | 分隔多个关键词。")).pack(anchor="w")
+            "包含 / 开头是 / 等于 可用 | 分隔多个关键词。"))
         self.t_breed = EditableTable(f1, [("匹配方式", 80, BREED_MODES), ("匹配内容", 260, None),
                                           ("品种", 140, None)], on_change=mark)
         self.t_breed.frame.pack(fill="x", pady=2)
@@ -612,9 +699,9 @@ class BreedTab:
         # 品系编码
         f2 = ttk.Frame(nb, padding=4)
         nb.add(f2, text="品系编码")
-        ttk.Label(f2, foreground="#666", text=(
+        _desc(f2, (
             "单一品系: 一位数字, 多位编码按级进杂交逐位拆解 (最左边是最近一次杂交); "
-            "合成系: 多位数字整体代表一个品系。")).pack(anchor="w")
+            "合成系: 多位数字整体代表一个品系。"))
         self.t_codes = EditableTable(f2, [("编码", 80, None), ("名称", 200, None),
                                           ("类型", 100, CODE_KINDS)], on_change=mark)
         self.t_codes.frame.pack(fill="x", pady=2)
@@ -622,19 +709,18 @@ class BreedTab:
         # 中文名称
         f3 = ttk.Frame(nb, padding=4)
         nb.add(f3, text="中文名称")
-        ttk.Label(f3, foreground="#666", text=(
+        _desc(f3, (
             "写法里没有可识别的数字编码时, 按顺序看是否包含这些名称并换算成编码 (如 托美 → 32)。"
-            "复合名称要排在单一名称前面。")).pack(anchor="w")
+            "复合名称要排在单一名称前面。"))
         self.t_text = EditableTable(f3, [("名称", 200, None), ("编码", 100, None)], on_change=mark)
         self.t_text.frame.pack(fill="x", pady=2)
 
         # 品系组合
         f4 = ttk.Frame(nb, padding=4)
         nb.add(f4, text="品系组合")
-        ttk.Label(f4, foreground="#666", text=(
+        _desc(f4, (
             "判定顺序: ① 编码等于 (如 80 → 含法)  ② 单一品系编码 (如 3、03 → 托佩克, 来自品系编码表)  "
-            "③ 数字恰好是 / 包含数字 (只用于含两种及以上数字的编码, 按顺序第一个命中的生效)。"),
-            wraplength=820).pack(anchor="w")
+            "③ 数字恰好是 / 包含数字 (只用于含两种及以上数字的编码, 按顺序第一个命中的生效)。"))
         self.t_combo = EditableTable(f4, [("条件", 100, COMBO_MODES), ("数字", 100, None),
                                           ("品系", 160, None)], on_change=mark)
         self.t_combo.frame.pack(fill="x", pady=2)
@@ -783,6 +869,8 @@ class BreedTab:
         for c in self.RESULT_COLS:
             self.tree.heading(c, text=c)
             self.tree.column(c, width=widths[c], anchor="w", stretch=c in ("血统构成", "与内置默认对比"))
+        if UI:
+            UI.register_tree(self.tree, widths)
         sb = ttk.Scrollbar(tf, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="both", expand=True)
@@ -852,24 +940,33 @@ class BreedTab:
 # ==============================================================================
 class App:
     def __init__(self, app_name: str, version: str, config_path: str):
+        global UI
         self.config_path = config_path
         self.cfg = self._load_cfg()
-        self.root = root = tk.Tk()
-        root.title(f"{app_name}  v{version}")
-        root.geometry("960x900")
-        root.minsize(820, 720)
+        # 高分屏: 必须在创建窗口之前声明 DPI 感知, 否则 Tk 按 96 DPI 排版, 字体会偏小或模糊
         if sys.platform.startswith("win"):
-            try:  # 高分屏下不模糊
+            try:
                 import ctypes
-                ctypes.windll.shcore.SetProcessDpiAwareness(1)
+                try:
+                    ctypes.windll.shcore.SetProcessDpiAwareness(1)
+                except Exception:
+                    ctypes.windll.user32.SetProcessDPIAware()
             except Exception:
                 pass
+        self.root = root = tk.Tk()
+        root.title(f"{app_name}  v{version}")
         style = ttk.Style()
         for theme in ("vista", "clam"):
             if theme in style.theme_names():
                 style.theme_use(theme)
                 break
-        style.configure("TNotebook.Tab", padding=(10, 4))
+        try:
+            scale = int(self.cfg.get("font_scale", DEFAULT_FONT_SCALE))
+        except (TypeError, ValueError):
+            scale = DEFAULT_FONT_SCALE
+        UI = self.ui = UIScale(root, scale)
+        self._init_geometry()
+        self._build_menu()
 
         self.nb = ttk.Notebook(root)
         self.nb.pack(fill="both", expand=True, padx=8, pady=8)
@@ -885,6 +982,76 @@ class App:
         self._frames = frames
         root.protocol("WM_DELETE_WINDOW", self._close)
 
+    def _init_geometry(self):
+        """窗口大小随屏幕缩放和字体大小放大, 但不超过屏幕"""
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        k = self.ui.dpi * max(1.0, self.ui.factor * 0.9)
+        w, h = min(int(960 * k), int(sw * 0.95)), min(int(900 * k), int(sh * 0.88))
+        self.root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
+        self.root.minsize(min(int(820 * self.ui.dpi), w), min(int(600 * self.ui.dpi), h))
+
+    def _build_menu(self):
+        root = self.root
+        self.v_scale = tk.IntVar(value=self.ui.scale)
+        bar = tk.Menu(root)
+        view = tk.Menu(bar, tearoff=False)
+        bar.add_cascade(label="视图(V)", menu=view, underline=3)
+        view.add_command(label="放大字体", accelerator="Ctrl++", command=lambda: self.zoom(1))
+        view.add_command(label="缩小字体", accelerator="Ctrl+-", command=lambda: self.zoom(-1))
+        view.add_command(label=f"恢复默认 ({DEFAULT_FONT_SCALE}%)", accelerator="Ctrl+0",
+                         command=lambda: self.zoom(0))
+        view.add_separator()
+        names = {100: "  标准", DEFAULT_FONT_SCALE: "  默认"}
+        for s in FONT_SCALES:
+            view.add_radiobutton(label=f"字体 {s}%{names.get(s, '')}", value=s, variable=self.v_scale,
+                                 command=lambda s=s: self.set_font_scale(s))
+        view.add_separator()
+        view.add_command(label="提示: 按住 Ctrl 滚动鼠标滚轮也可以调整", state="disabled")
+        root.configure(menu=bar)
+        for seq in ("<Control-plus>", "<Control-equal>", "<Control-KP_Add>"):
+            root.bind_all(seq, lambda e: self.zoom(1))
+        for seq in ("<Control-minus>", "<Control-KP_Subtract>"):
+            root.bind_all(seq, lambda e: self.zoom(-1))
+        for seq in ("<Control-Key-0>", "<Control-KP_0>"):
+            root.bind_all(seq, lambda e: self.zoom(0))
+        root.bind_all("<Control-MouseWheel>", lambda e: self.zoom(1 if e.delta > 0 else -1))
+        root.bind_all("<Control-Button-4>", lambda e: self.zoom(1))     # Linux 滚轮
+        root.bind_all("<Control-Button-5>", lambda e: self.zoom(-1))
+
+    def zoom(self, delta: int):
+        if delta == 0:
+            self.set_font_scale(DEFAULT_FONT_SCALE)
+        else:
+            self.ui.step(delta)
+            self._after_zoom()
+        return "break"
+
+    def set_font_scale(self, scale: int):
+        self.ui.set(scale)
+        self._after_zoom()
+
+    def _after_zoom(self):
+        self.v_scale.set(self.ui.scale)
+        self._fit_window()
+        if getattr(self, "_zoom_save", None):
+            self.root.after_cancel(self._zoom_save)
+        self._zoom_save = self.root.after(800, self.save_cfg)    # 连续调整时只保存一次
+
+    def _fit_window(self):
+        """字体放大后内容放不下时, 把窗口放大(不超过屏幕); 缩小字体时不缩窗口"""
+        r = self.root
+        if r.state() == "zoomed":
+            return
+        r.update_idletasks()
+        sw, sh = r.winfo_screenwidth(), r.winfo_screenheight()
+        w, h = r.winfo_width(), r.winfo_height()
+        nw = max(w, min(r.winfo_reqwidth() + 16, int(sw * 0.95)))
+        nh = max(h, min(r.winfo_reqheight() + 16, int(sh * 0.88)))
+        if (nw, nh) != (w, h):
+            x = min(max(0, r.winfo_x()), max(0, sw - nw))
+            y = min(max(0, r.winfo_y()), max(0, sh - nh))
+            r.geometry(f"{nw}x{nh}+{x}+{y}")
+
     def _load_cfg(self) -> dict:
         try:
             with open(self.config_path, encoding="utf-8") as f:
@@ -898,6 +1065,7 @@ class App:
     def save_cfg(self):
         data = {k: t.config() for k, t in self.tabs.items()}
         data["breed"] = self.breed.config()
+        data["font_scale"] = self.ui.scale
         try:
             cur = str(self.nb.select())
             data["tab_key"] = next((k for k, f in self._frames.items() if str(f) == cur), "sow")
